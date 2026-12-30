@@ -1,0 +1,14 @@
+[package]
+name = "asus-fan-control"
+description = "CLI Linux Rust port of AsusFanControl using asus-wmi/hwmon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "asus-fan-control"
+path = "src/main.rs"
+
+[dependencies]
+asus-fan-control-core.workspace = true
