@@ -390,3 +390,9 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
+
+# Rust / Nix
+/target
+/result
+/result-*
+.direnv/
