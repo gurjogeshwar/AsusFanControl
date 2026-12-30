@@ -1,35 +1,114 @@
-# Asus Fan Control
+# AsusFanControl (Linux / Rust)
 
-### Download
-Go to [releases](../../releases)
+Linux Rust port of [Karmel0x/AsusFanControl](https://github.com/Karmel0x/AsusFanControl) with a CLI, a menu bar JSON / Unix socket API, a **GPUI + `gpui-kit`** desktop GUI, and Nix flake packaging using [`coffee`](https://github.com/kiyors/coffee) (with `forge`).
 
-### Run
+## Backends
 
-<details>
-    <summary>Command line: `AsusFanControl.exe`</summary>
-    
-    AsusFanControl.exe <args>
-        --get-fan-speeds
-        --set-fan-speeds=0-100 (percent value, 0 for turning off test mode)
-        --get-fan-count
-        --get-fan-speed=fanId (comma separated)
-        --set-fan-speed=fanId:0-100 (comma separated, percent value, 0 for turning off test mode)
-        --get-cpu-temp
-</details>
+Fan control automatically selects the best available backend on your ASUS laptop:
 
-GUI: `AsusFanControlGUI.exe`  
+1. **`hwmon PWM`** — standard Linux `asus-wmi` `pwm*` duty files when exposed by firmware.
+2. **`ASUS EC (0x25C/0x25D)`** — direct private EC I/O via `/dev/port` (the same Table 2 protocol used by Windows `AsusWinIO64.dll`), enabling true **0–100% per-fan PWM control** and live duty % readouts on models like the **ASUS TUF Gaming A15 FA506QM** where `asus-nb-wmi` `DEVS(0x00110013/14)` is a firmware no-op.
+3. **`hwmon mode-only`** — fallback when only `pwm*_enable` exists.
 
-![AsusFanControlGUI](https://github.com/Karmel0x/AsusFanControl/assets/25367564/fe197ad0-7079-4d51-ae78-177cb6369e96)
+Thermal profile switching (`quiet` / `balanced` / `performance`) prefers `asusctl profile set` (unprivileged over D-Bus via `asusd`) and falls back to `platform-profile` / `throttle_thermal_policy` sysfs writes.
 
-### Why need it?
-My laptop does not support the [Fan Profile](https://github.com/Karmel0x/AsusFanControl/assets/25367564/924d990a-bf20-4b8d-bf9d-56c460174d99) option, but it often overheats. Looked for apps to control fans, but none is working.
+Unprivileged GUI/CLI writes to `/dev/port` or root-owned sysfs files elevate cleanly per-operation via `sudo -n` with `pkexec` fallback, so the Wayland GUI never runs as root.
 
-### Compatibility
-This program should work on any laptop with x64 windows where [Fan Diagnosis](https://github.com/Karmel0x/AsusFanControl/assets/25367564/7129833b-97af-4da8-9148-b71e49552ea4) in [MyASUS](https://apps.microsoft.com/store/detail/myasus/9N7R5S6B0ZZH) application is working as it is using same library.
+## Workspace layout
 
-[ASUS System Control Interface](https://www.asus.com/support/faq/1047338/) is necessary for this software to work - `ASUS System Analysis` service [must be running](../../issues/16). It's automatically installed with `MyASUS` app.
+- `crates/core` (`asus-fan-control-core`): `sysfs`, `ec`, `api`, and `cli` modules
+- `crates/cli` (`asus-fan-control`): CLI binary + JSON/menu-bar/socket API
+- `crates/gui` (`asus-fan-control-gui`): GPUI + `gpui-kit` desktop GUI
+- `nix/`: `package.nix`, `devshell.nix`, `checks.nix`, `overlay.nix`, `module.nix`
+- `flake.nix`: root Nix flake wiring everything together
 
-Included `AsusWinIO64.dll` is licenced to `(c) ASUSTek COMPUTER INC.` which can be found in `C:\Windows\System32\DriverStore\FileRepository\asussci2.inf_amd64_-\ASUSSystemAnalysis\` if you have MyASUS installed.
+## Usage
 
-[Works on](../../issues/13): 
-- ASUS: VivoBook, ZenBook, TUF Gaming, ROG Strix, ROG Zephyrus, ROG Flow
+### CLI
+
+```bash
+asus-fan-control --status
+asus-fan-control --get-fan-count
+asus-fan-control --get-fan-speeds
+asus-fan-control --get-fan-speed=0,1
+asus-fan-control --set-fan-speeds=80        # 0 restores auto BIOS mode
+asus-fan-control --set-fan-speed=0:80,1:60
+asus-fan-control --get-cpu-temp
+asus-fan-control --get-profile
+asus-fan-control --set-profile=quiet|balanced|performance  # aliases: silent, turbo
+```
+
+### Menu Bar / JSON API
+
+```bash
+# Full structured JSON status
+asus-fan-control --json
+
+# Single-line menu bar payload (Waybar / amane / custom bars)
+asus-fan-control --menubar
+
+# Streaming menu bar JSON lines (default interval: 2s)
+asus-fan-control --watch-menubar=2
+```
+
+### Local Unix Socket API
+
+Start the newline-delimited JSON server (default socket: `$XDG_RUNTIME_DIR/asus-fan-control.sock`):
+
+```bash
+asus-fan-control --serve
+# or custom path:
+asus-fan-control --serve=/tmp/asus-fan-control.sock
+```
+
+Example requests (one JSON object per line):
+
+```json
+{"cmd":"ping"}
+{"cmd":"status"}
+{"cmd":"menubar"}
+{"cmd":"set_profile","profile":"balanced"}
+{"cmd":"set_fan_speeds","percent":80}
+{"cmd":"set_fan_speed","fan_id":0,"percent":0}
+```
+
+### GUI
+
+```bash
+asus-fan-control-gui
+```
+
+## Nix
+
+```bash
+# Enter dev shell (coffee Rust toolchain with forge + GPUI Linux deps)
+nix develop
+
+# Run checks (build, unit tests, clippy, rustfmt, nixfmt)
+nix flake check
+
+# Run CLI or GUI directly
+nix run . -- --status
+nix run .#gui
+
+# Install into your Nix profile
+nix profile add .
+```
+
+### NixOS module
+
+```nix
+inputs.asus-fan-control.url = "github:gurjogeshwar/AsusFanControl";
+
+# In your NixOS host config:
+imports = [ inputs.asus-fan-control.nixosModules.default ];
+programs.asus-fan-control = {
+  enable = true;
+  allowGroupAccess = true; # optional udev rules for wheel group
+  bootProfile = "balanced"; # optional: quiet | balanced | performance
+};
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

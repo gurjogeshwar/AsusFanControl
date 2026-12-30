@@ -74,7 +74,6 @@ rustPlatform.buildRustPackage {
       exec = "asus-fan-control-gui";
       categories = [
         "System"
-        "Settings"
         "HardwareSettings"
       ];
       terminal = false;
