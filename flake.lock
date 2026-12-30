@@ -1,0 +1,48 @@
+{
+  "nodes": {
+    "coffee": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798612981,
+        "narHash": "sha256-P7+AP05CBbTnvpbkvLR9rKIl2Ij3welefobryfm3zBQ=",
+        "owner": "kiyors",
+        "repo": "coffee",
+        "rev": "2fbc38573e44eba91ca270f4c9ade275303a4628",
+        "type": "github"
+      },
+      "original": {
+        "owner": "kiyors",
+        "repo": "coffee",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1798465808,
+        "narHash": "sha256-5MIUMnEVzI7fB5zVYtp7fVQCyDzDlwexov826oEZs/E=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "c4761e97a7a1219b83355ea42658cecc5f6d9b40",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nixos",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "coffee": "coffee",
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
