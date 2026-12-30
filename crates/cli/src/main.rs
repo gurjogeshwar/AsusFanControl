@@ -226,4 +226,53 @@ mod tests {
 
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn api_json_menubar_and_socket_commands() {
+        use asus_fan_control_core::api::{
+            handle_request_line, status_to_json, status_to_menubar_json,
+        };
+
+        let (root, paths) = temp_sysfs("api");
+        let asus = paths.hwmon_dir.join("hwmon0");
+        write_file(&asus.join("name"), "asus\n");
+        write_file(&asus.join("fan1_input"), "3200\n");
+        write_file(&asus.join("fan1_label"), "cpu_fan\n");
+        write_file(&asus.join("pwm1_enable"), "2\n");
+        write_file(&asus.join("pwm1"), "128\n");
+
+        let k10 = paths.hwmon_dir.join("hwmon5");
+        write_file(&k10.join("name"), "k10temp\n");
+        write_file(&k10.join("temp1_label"), "Tctl\n");
+        write_file(&k10.join("temp1_input"), "54500\n");
+
+        let pp = paths
+            .platform_dir
+            .join("platform-profile/platform-profile-0");
+        write_file(&pp.join("profile"), "balanced\n");
+        write_file(&pp.join("choices"), "quiet balanced performance\n");
+
+        let ctrl = AsusControl::open_with_paths(paths).unwrap();
+        let status = ctrl.status().unwrap();
+
+        let json = status_to_json(&status);
+        assert!(json.contains("\"ok\":true"));
+        assert!(json.contains("\"profile\":\"balanced\""));
+        assert!(json.contains("\"rpm\":3200"));
+        assert!(json.contains("\"percent\":50"));
+
+        let bar = status_to_menubar_json(&status);
+        assert!(bar.contains("\"text\":\"3200 RPM • 54°C\""));
+        assert!(bar.contains("\"percentage\":50"));
+        assert!(bar.contains("\"class\":[\"balanced\",\"auto\"]"));
+
+        assert!(handle_request_line(&ctrl, r#"{"cmd":"ping"}"#).contains("\"ok\":true"));
+        let res = handle_request_line(&ctrl, r#"{"cmd":"set_fan_speed","fan_id":0,"percent":75}"#);
+        assert!(res.contains("\"percent\":75"));
+        let res = handle_request_line(&ctrl, r#"{"cmd":"set_profile","profile":"quiet"}"#);
+        assert!(res.contains("\"profile\":\"quiet\""));
+        assert!(handle_request_line(&ctrl, r#"{"cmd":"bogus"}"#).contains("\"ok\":false"));
+
+        let _ = fs::remove_dir_all(root);
+    }
 }

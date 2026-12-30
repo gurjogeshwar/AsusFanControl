@@ -1,3 +1,6 @@
+use std::path::PathBuf;
+
+use crate::api;
 use crate::sysfs::{AsusControl, AsusError, SetSpeedOutcome, ThermalProfile};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +14,10 @@ pub enum Command {
     GetProfile,
     SetProfile(ThermalProfile),
     Status,
+    Json,
+    Menubar,
+    WatchMenubar(u64),
+    Serve(Option<PathBuf>),
     Help,
     Version,
 }
@@ -26,6 +33,10 @@ pub fn print_usage() {
     println!("\t--get-profile");
     println!("\t--set-profile=quiet|balanced|performance (aliases: silent, turbo)");
     println!("\t--status");
+    println!("\t--json (machine-readable full status JSON)");
+    println!("\t--menubar (single-line JSON for Waybar/amane/custom bars)");
+    println!("\t--watch-menubar[=SECS] (stream menu bar JSON lines, default 2s)");
+    println!("\t--serve[=SOCKET_PATH] (newline-delimited JSON Unix socket API)");
     println!("\t-h, --help");
     println!("\t-V, --version");
 }
@@ -57,6 +68,28 @@ where
             commands.push(Command::SetProfile(ThermalProfile::parse(val)?));
         } else if arg == "--status" {
             commands.push(Command::Status);
+        } else if arg == "--json" {
+            commands.push(Command::Json);
+        } else if arg == "--menubar" {
+            commands.push(Command::Menubar);
+        } else if arg == "--watch-menubar" {
+            commands.push(Command::WatchMenubar(2));
+        } else if let Some(val) = arg.strip_prefix("--watch-menubar=") {
+            let secs: u64 = val
+                .trim()
+                .parse()
+                .map_err(|_| AsusError::InvalidInput(format!("invalid interval '{val}'")))?;
+            commands.push(Command::WatchMenubar(secs.max(1)));
+        } else if arg == "--serve" {
+            commands.push(Command::Serve(None));
+        } else if let Some(val) = arg.strip_prefix("--serve=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(AsusError::InvalidInput(
+                    "socket path cannot be empty".to_string(),
+                ));
+            }
+            commands.push(Command::Serve(Some(PathBuf::from(trimmed))));
         } else if arg == "-h" || arg == "--help" {
             commands.push(Command::Help);
         } else if arg == "-V" || arg == "--version" {
@@ -138,6 +171,21 @@ pub fn run_commands(control: &AsusControl, commands: &[Command]) -> Result<(), A
             Command::Status => {
                 let status = control.status()?;
                 print_status(&status);
+            }
+            Command::Json => {
+                let status = control.status()?;
+                println!("{}", api::status_to_json(&status));
+            }
+            Command::Menubar => {
+                let status = control.status()?;
+                println!("{}", api::status_to_menubar_json(&status));
+            }
+            Command::WatchMenubar(secs) => {
+                api::watch_menubar(control, *secs)?;
+            }
+            Command::Serve(path) => {
+                let socket_path = path.clone().unwrap_or_else(api::default_socket_path);
+                api::serve_socket(control, &socket_path)?;
             }
             Command::Help => print_usage(),
             Command::Version => println!("asus-fan-control {}", env!("CARGO_PKG_VERSION")),
