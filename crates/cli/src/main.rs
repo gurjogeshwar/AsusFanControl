@@ -37,7 +37,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let control = match AsusControl::open() {
+    let is_server = commands.iter().any(|c| matches!(c, Command::Serve(_)));
+    let control = if is_server {
+        AsusControl::open_direct()
+    } else {
+        AsusControl::open()
+    };
+    let control = match control {
         Ok(c) => c,
         Err(err) => {
             eprintln!("error: {err}");
@@ -272,6 +278,82 @@ mod tests {
         let res = handle_request_line(&ctrl, r#"{"cmd":"set_profile","profile":"quiet"}"#);
         assert!(res.contains("\"profile\":\"quiet\""));
         assert!(handle_request_line(&ctrl, r#"{"cmd":"bogus"}"#).contains("\"ok\":false"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn daemon_socket_client_round_trips_status_and_controls() {
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        use asus_fan_control_core::api::{handle_request_line, parse_status_response};
+
+        let (root, paths) = temp_sysfs("daemon");
+        let asus = paths.hwmon_dir.join("hwmon0");
+        write_file(&asus.join("name"), "asus\n");
+        write_file(&asus.join("fan1_input"), "3600\n");
+        write_file(&asus.join("fan1_label"), "cpu_fan\n");
+        write_file(&asus.join("pwm1_enable"), "2\n");
+        write_file(&asus.join("pwm1"), "128\n");
+
+        let k10 = paths.hwmon_dir.join("hwmon5");
+        write_file(&k10.join("name"), "k10temp\n");
+        write_file(&k10.join("temp1_label"), "Tctl\n");
+        write_file(&k10.join("temp1_input"), "61250\n");
+
+        let pp = paths
+            .platform_dir
+            .join("platform-profile/platform-profile-0");
+        write_file(&pp.join("profile"), "balanced\n");
+        write_file(&pp.join("choices"), "quiet balanced performance\n");
+        write_file(&paths.dmi_dir.join("sys_vendor"), "ASUSTeK\n");
+        write_file(&paths.dmi_dir.join("product_name"), "FA506QM\n");
+        write_file(&paths.dmi_dir.join("bios_version"), "FA506QM.316\n");
+
+        let sock = root.join("asus-fan-control.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server_ctrl = AsusControl::open_with_paths(paths).unwrap();
+
+        let server = thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let resp = handle_request_line(&server_ctrl, &line);
+                writeln!(stream, "{resp}").unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let client = AsusControl::open_with_socket(sock).unwrap();
+        let st = client.status().unwrap();
+        assert_eq!(st.dmi.product_name.as_deref(), Some("ASUSTeK FA506QM"));
+        assert_eq!(st.dmi.bios_version.as_deref(), Some("FA506QM.316"));
+        assert_eq!(st.fans.len(), 1);
+        assert_eq!(st.fans[0].rpm, 3600);
+        assert_eq!(st.active_profile, Some(ThermalProfile::Balanced));
+        assert!((st.cpu_temp.unwrap().celsius - 61.2).abs() < 0.15);
+
+        let outcomes = client.set_fan_speeds(75).unwrap();
+        assert_eq!(
+            outcomes,
+            vec![SetSpeedOutcome::ManualDuty {
+                fan_id: 0,
+                percent: 75,
+                duty: 191,
+            }]
+        );
+        client.set_profile(&ThermalProfile::Performance).unwrap();
+        let st2 = client.status().unwrap();
+        assert_eq!(st2.active_profile, Some(ThermalProfile::Performance));
+
+        server.join().unwrap();
+
+        let err = parse_status_response(r#"{"ok":false,"error":"boom \"quoted\""}"#).unwrap_err();
+        assert!(err.to_string().contains("boom \"quoted\""));
 
         let _ = fs::remove_dir_all(root);
     }

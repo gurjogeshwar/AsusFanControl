@@ -6,7 +6,23 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use crate::sysfs::{AsusControl, AsusError, FanBackend, PwmMode, SystemStatus, ThermalProfile};
+use crate::sysfs::{
+    AsusControl, AsusError, DmiInfo, FanBackend, FanInfo, PwmMode, SystemStatus, TempReading,
+    ThermalProfile,
+};
+
+pub const DAEMON_SOCKET_PATH: &str = "/run/asus-fan-control/asus-fan-control.sock";
+pub const SOCKET_ENV_VAR: &str = "ASUS_FAN_CONTROL_SOCKET";
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn daemon_socket_path() -> PathBuf {
+    if let Some(path) = env::var_os(SOCKET_ENV_VAR)
+        && !path.is_empty()
+    {
+        return PathBuf::from(path);
+    }
+    PathBuf::from(DAEMON_SOCKET_PATH)
+}
 
 pub fn default_socket_path() -> PathBuf {
     if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR") {
@@ -142,14 +158,17 @@ pub fn status_to_json(status: &SystemStatus) -> String {
         .collect::<Vec<_>>()
         .join(",");
 
+    let ec_error = json_opt_str(status.ec_error.as_deref());
+
     format!(
-        "{{\"ok\":true,\"system\":{},\"bios\":{},\"hwmon\":{},\"backend\":{},\"backend_label\":{},\"ec_version\":{},\"custom_fan_curve\":{},\"profile\":{},\"profile_choices\":[{}],\"cpu_temp\":{},\"gpu_temps\":[{}],\"fans\":[{}]}}",
+        "{{\"ok\":true,\"system\":{},\"bios\":{},\"hwmon\":{},\"backend\":{},\"backend_label\":{},\"ec_version\":{},\"ec_error\":{},\"custom_fan_curve\":{},\"profile\":{},\"profile_choices\":[{}],\"cpu_temp\":{},\"gpu_temps\":[{}],\"fans\":[{}]}}",
         json_opt_str(system_opt),
         json_opt_str(status.dmi.bios_version.as_deref()),
         json_escape(&status.asus_hwmon_path.to_string_lossy()),
         json_escape(backend_slug(status.backend)),
         json_escape(status.backend.as_str()),
         ec_version,
+        ec_error,
         status.has_custom_fan_curve,
         json_opt_str(profile),
         choices,
@@ -324,7 +343,9 @@ pub fn handle_request_line(control: &AsusControl, line: &str) -> String {
 }
 
 pub fn serve_socket(control: &AsusControl, socket_path: &Path) -> Result<(), AsusError> {
-    if let Some(parent) = socket_path.parent() {
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent).map_err(|source| AsusError::Io {
             path: parent.to_path_buf(),
             source,
@@ -340,16 +361,20 @@ pub fn serve_socket(control: &AsusControl, socket_path: &Path) -> Result<(), Asu
     })?;
     println!("Listening on {}", socket_path.display());
 
-    for incoming in listener.incoming() {
-        let stream = match incoming {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("socket accept error: {err}");
-                continue;
-            }
-        };
-        let _ = handle_client(control, stream);
-    }
+    thread::scope(|scope| {
+        for incoming in listener.incoming() {
+            let stream = match incoming {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("socket accept error: {err}");
+                    continue;
+                }
+            };
+            scope.spawn(move || {
+                let _ = handle_client(control, stream);
+            });
+        }
+    });
 
     let _ = fs::remove_file(socket_path);
     Ok(())
@@ -369,42 +394,436 @@ fn handle_client(control: &AsusControl, mut stream: UnixStream) -> io::Result<()
     Ok(())
 }
 
+pub fn send_request(socket_path: &Path, request: &str) -> Result<String, AsusError> {
+    let mut stream = UnixStream::connect(socket_path).map_err(|source| AsusError::Io {
+        path: socket_path.to_path_buf(),
+        source,
+    })?;
+    let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
+    writeln!(stream, "{request}").map_err(|source| AsusError::Io {
+        path: socket_path.to_path_buf(),
+        source,
+    })?;
+    stream.flush().map_err(|source| AsusError::Io {
+        path: socket_path.to_path_buf(),
+        source,
+    })?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let read = reader
+        .read_line(&mut line)
+        .map_err(|source| AsusError::Io {
+            path: socket_path.to_path_buf(),
+            source,
+        })?;
+    if read == 0 {
+        return Err(AsusError::InvalidData(format!(
+            "daemon at '{}' closed connection without replying",
+            socket_path.display()
+        )));
+    }
+    Ok(line)
+}
+
+pub fn ping_daemon(socket_path: &Path) -> bool {
+    send_request(socket_path, r#"{"cmd":"ping"}"#)
+        .ok()
+        .and_then(|line| parse_json(&line))
+        .and_then(|val| val.get_bool("ok"))
+        .unwrap_or(false)
+}
+
+pub fn parse_status_response(raw: &str) -> Result<SystemStatus, AsusError> {
+    let json = parse_json(raw)
+        .ok_or_else(|| AsusError::InvalidData("invalid JSON response from daemon".to_string()))?;
+
+    if !json.get_bool("ok").unwrap_or(false) {
+        let msg = json
+            .get_str("error")
+            .unwrap_or("daemon request failed")
+            .to_string();
+        return Err(AsusError::UnsupportedControl(msg));
+    }
+
+    let system = json.get_str("system");
+    let (vendor, product_name) = match system {
+        Some(s) if !s.is_empty() => (None, Some(s.to_string())),
+        _ => (None, None),
+    };
+    let bios_version = json.get_str("bios").map(ToOwned::to_owned);
+    let asus_hwmon_path = PathBuf::from(json.get_str("hwmon").unwrap_or("/sys/class/hwmon"));
+
+    let backend = match json.get_str("backend") {
+        Some("hwmon-pwm") => FanBackend::HwmonPwm,
+        Some("asus-ec") => FanBackend::AsusEc,
+        Some("hwmon-mode-only") => FanBackend::HwmonModeOnly,
+        _ => FanBackend::None,
+    };
+    let ec_version = json
+        .get_u64("ec_version")
+        .and_then(|v| u8::try_from(v).ok());
+    let ec_error = json.get_str("ec_error").map(ToOwned::to_owned);
+    let has_custom_fan_curve = json.get_bool("custom_fan_curve").unwrap_or(false);
+
+    let active_profile = json
+        .get_str("profile")
+        .and_then(|s| ThermalProfile::parse(s).ok());
+    let profile_choices = json
+        .get_array("profile_choices")
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Json::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let cpu_temp = json.get("cpu_temp").and_then(parse_temp_reading);
+    let gpu_temps = json
+        .get_array("gpu_temps")
+        .map(|items| items.iter().filter_map(parse_temp_reading).collect())
+        .unwrap_or_default();
+
+    let fans = json
+        .get_array("fans")
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let id = usize::try_from(item.get_u64("id")?).ok()?;
+                    let sysfs_index = usize::try_from(item.get_u64("sysfs_index")?).ok()?;
+                    let rpm = u32::try_from(item.get_u64("rpm")?).ok()?;
+                    let label = item.get_str("label").map(ToOwned::to_owned);
+                    let pwm_enable = item.get_str("mode").and_then(|m| match m {
+                        "auto" => Some(PwmMode::Auto),
+                        "manual" => Some(PwmMode::Manual),
+                        "full-speed" => Some(PwmMode::FullSpeed),
+                        "other" => Some(PwmMode::Other(0)),
+                        _ => None,
+                    });
+                    let pwm_duty = item.get_u64("duty").and_then(|d| u8::try_from(d).ok());
+                    Some(FanInfo {
+                        id,
+                        sysfs_index,
+                        label,
+                        rpm,
+                        pwm_path: None,
+                        pwm_enable_path: None,
+                        pwm_enable,
+                        pwm_duty,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(SystemStatus {
+        dmi: DmiInfo {
+            vendor,
+            product_name,
+            bios_version,
+        },
+        asus_hwmon_path,
+        backend,
+        ec_version,
+        ec_error,
+        has_custom_fan_curve,
+        fans,
+        cpu_temp,
+        gpu_temps,
+        active_profile,
+        profile_choices,
+    })
+}
+
+fn parse_temp_reading(val: &Json) -> Option<TempReading> {
+    let source = val.get_str("source")?.to_string();
+    let label = val.get_str("label").map(ToOwned::to_owned);
+    let celsius = val.get_f64("celsius")? as f32;
+    Some(TempReading {
+        source,
+        label,
+        celsius,
+    })
+}
+
 /// Lightweight extractor for flat JSON object string fields (avoids pulling serde).
 fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = json[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            },
-            other => out.push(other),
-        }
-    }
-    None
+    parse_json(json)?.get_str(key).map(ToOwned::to_owned)
 }
 
 /// Lightweight extractor for flat JSON object non-negative integer fields.
 fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = json[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
+    parse_json(json)?.get_u64(key)
+}
+
+#[derive(Debug, Clone)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Self::Object(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
     }
-    digits.parse::<u64>().ok()
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn get_str(&self, key: &str) -> Option<&str> {
+        self.get(key)?.as_str()
+    }
+
+    fn get_bool(&self, key: &str) -> Option<bool> {
+        match self.get(key)? {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn get_f64(&self, key: &str) -> Option<f64> {
+        match self.get(key)? {
+            Self::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn get_u64(&self, key: &str) -> Option<u64> {
+        let n = self.get_f64(key)?;
+        if n >= 0.0 && n.is_finite() && n.fract() == 0.0 && n <= u64::MAX as f64 {
+            Some(n as u64)
+        } else {
+            None
+        }
+    }
+
+    fn get_array(&self, key: &str) -> Option<&[Json]> {
+        match self.get(key)? {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn expect(&mut self, expected: u8) -> Option<()> {
+        if self.next_byte()? == expected {
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn consume_literal(&mut self, lit: &[u8]) -> Option<()> {
+        if self.bytes.get(self.pos..self.pos + lit.len())? == lit {
+            self.pos += lit.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_value(&mut self) -> Option<Json> {
+        self.skip_ws();
+        match self.peek()? {
+            b'n' => {
+                self.consume_literal(b"null")?;
+                Some(Json::Null)
+            }
+            b't' => {
+                self.consume_literal(b"true")?;
+                Some(Json::Bool(true))
+            }
+            b'f' => {
+                self.consume_literal(b"false")?;
+                Some(Json::Bool(false))
+            }
+            b'"' => Some(Json::String(self.parse_string()?)),
+            b'[' => Some(Json::Array(self.parse_array()?)),
+            b'{' => Some(Json::Object(self.parse_object()?)),
+            b'-' | b'0'..=b'9' => Some(Json::Number(self.parse_number()?)),
+            _ => None,
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.next_byte()?;
+            match b {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let esc = self.next_byte()?;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?)
+                                .ok()?;
+                            let code = u16::from_str_radix(hex, 16).ok()?;
+                            self.pos += 4;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                self.expect(b'\\')?;
+                                self.expect(b'u')?;
+                                let lo_hex =
+                                    std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?)
+                                        .ok()?;
+                                let lo = u16::from_str_radix(lo_hex, 16).ok()?;
+                                self.pos += 4;
+                                if !(0xDC00..=0xDFFF).contains(&lo) {
+                                    return None;
+                                }
+                                let combined = 0x10000
+                                    + (((u32::from(code) - 0xD800) << 10)
+                                        | (u32::from(lo) - 0xDC00));
+                                out.push(char::from_u32(combined)?);
+                            } else {
+                                out.push(char::from_u32(u32::from(code))?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                c if c < 0x80 => out.push(c as char),
+                _ => {
+                    // Decode UTF-8 sequence starting at self.pos - 1.
+                    let start = self.pos - 1;
+                    let width = if (b & 0xE0) == 0xC0 {
+                        2
+                    } else if (b & 0xF0) == 0xE0 {
+                        3
+                    } else if (b & 0xF8) == 0xF0 {
+                        4
+                    } else {
+                        return None;
+                    };
+                    let end = start + width;
+                    let s = std::str::from_utf8(self.bytes.get(start..end)?).ok()?;
+                    out.push_str(s);
+                    self.pos = end;
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<f64> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        s.parse::<f64>().ok()
+    }
+
+    fn parse_array(&mut self) -> Option<Vec<Json>> {
+        self.expect(b'[')?;
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(items);
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.next_byte()? {
+                b',' => continue,
+                b']' => return Some(items),
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Option<Vec<(String, Json)>> {
+        self.expect(b'{')?;
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(entries);
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            self.expect(b':')?;
+            let value = self.parse_value()?;
+            entries.push((key, value));
+            self.skip_ws();
+            match self.next_byte()? {
+                b',' => continue,
+                b'}' => return Some(entries),
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn parse_json(input: &str) -> Option<Json> {
+    let mut parser = JsonParser::new(input);
+    let value = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.pos == parser.bytes.len() {
+        Some(value)
+    } else {
+        None
+    }
 }

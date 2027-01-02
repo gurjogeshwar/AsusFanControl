@@ -587,12 +587,25 @@ impl FanControlView {
                         ),
                 )
         } else {
-            let note = if has_custom_curve {
+            let ec_error = self
+                .status
+                .as_ref()
+                .and_then(|s| s.ec_error.as_deref())
+                .map(str::to_string);
+            let note = if let Some(err) = ec_error {
+                format!(
+                    "ASUS EC backend unavailable ({err}). Enable \
+                     programs.asus-fan-control.daemon.enable = true (or run with sudo) \
+                     for 0–100% PWM control. Fallback controls below:"
+                )
+            } else if has_custom_curve {
                 "This board exposes asus_custom_fan_curve (configurable via asusctl fan-curve), \
                  but no direct pwm duty files."
+                    .to_string()
             } else {
                 "Direct PWM duty (0–100%) and custom fan curves are not exposed by this board's \
                  asus-nb-wmi firmware. Use Thermal Profile above or toggle the mode below:"
+                    .to_string()
             };
 
             div()

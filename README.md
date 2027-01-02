@@ -12,7 +12,7 @@ Fan control automatically selects the best available backend on your ASUS laptop
 
 Thermal profile switching (`quiet` / `balanced` / `performance`) prefers `asusctl profile set` (unprivileged over D-Bus via `asusd`) and falls back to `platform-profile` / `throttle_thermal_policy` sysfs writes.
 
-Unprivileged GUI/CLI writes to `/dev/port` or root-owned sysfs files elevate cleanly per-operation via `sudo -n` with `pkexec` fallback, so the Wayland GUI never runs as root.
+Unprivileged GUI/CLI clients automatically connect to `asus-fan-controld` when enabled via `programs.asus-fan-control.daemon.enable = true` (group-owned Unix socket at `/run/asus-fan-control/asus-fan-control.sock`), avoiding passwordless `sudo` or `kmem` access. Wcomithout the daemon, direct writes to `/dev/port` or root-owned sysfs files fall back to `sudo -n` / `pkexec`.
 
 ## Workspace layout
 
@@ -105,6 +105,7 @@ imports = [ inputs.asus-fan-control.nixosModules.default ];
 programs.asus-fan-control = {
   enable = true;
   allowGroupAccess = true; # optional udev rules for wheel group
+  daemon.enable = true; # recommended: privileged EC/sysfs daemon on Unix socket
   bootProfile = "balanced"; # optional: quiet | balanced | performance
 };
 ```

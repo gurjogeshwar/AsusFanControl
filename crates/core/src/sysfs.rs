@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use crate::api;
 use crate::ec;
 
 #[derive(Debug, Clone)]
@@ -170,6 +171,7 @@ pub struct SystemStatus {
     pub asus_hwmon_path: PathBuf,
     pub backend: FanBackend,
     pub ec_version: Option<u8>,
+    pub ec_error: Option<String>,
     pub has_custom_fan_curve: bool,
     pub fans: Vec<FanInfo>,
     pub cpu_temp: Option<TempReading>,
@@ -220,21 +222,57 @@ impl std::error::Error for AsusError {}
 pub struct AsusControl {
     paths: SysfsPaths,
     asus_hwmon: PathBuf,
+    /// When set, all operations are forwarded to the privileged Unix socket daemon.
+    daemon_socket: Option<PathBuf>,
     /// When true (real `/sys` access), allows falling back to `asusctl` for
     /// thermal profiles, direct ASUS EC ports (`0x25C`/`0x25D`), and `sudo -n` / `pkexec`.
     use_system_helpers: bool,
     /// True when the private ASUS EC table (`0x25C`/`0x25D`) responded to probing.
     has_ec_backend: bool,
+    /// Human-readable error when the EC backend probe failed (if applicable).
+    ec_probe_error: Option<String>,
 }
 
 impl AsusControl {
     pub fn open() -> Result<Self, AsusError> {
+        let sock = api::daemon_socket_path();
+        if api::ping_daemon(&sock) {
+            return Ok(Self::from_daemon_socket(sock));
+        }
+        Self::open_direct()
+    }
+
+    pub fn open_direct() -> Result<Self, AsusError> {
         let mut ctrl = Self::open_with_paths(SysfsPaths::default())?;
         ctrl.use_system_helpers = true;
-        if !ctrl.has_direct_hwmon_pwm() && ec::probe_with_elevation().is_ok() {
-            ctrl.has_ec_backend = true;
+        if !ctrl.has_direct_hwmon_pwm() {
+            match ec::probe_with_elevation() {
+                Ok(_) => ctrl.has_ec_backend = true,
+                Err(err) => ctrl.ec_probe_error = Some(err.to_string()),
+            }
         }
         Ok(ctrl)
+    }
+
+    pub fn open_with_socket(socket_path: PathBuf) -> Result<Self, AsusError> {
+        if !api::ping_daemon(&socket_path) {
+            return Err(AsusError::DeviceNotFound(format!(
+                "no responding asus-fan-control daemon at '{}'",
+                socket_path.display()
+            )));
+        }
+        Ok(Self::from_daemon_socket(socket_path))
+    }
+
+    fn from_daemon_socket(socket_path: PathBuf) -> Self {
+        Self {
+            paths: SysfsPaths::default(),
+            asus_hwmon: PathBuf::from("/sys/class/hwmon"),
+            daemon_socket: Some(socket_path),
+            use_system_helpers: false,
+            has_ec_backend: false,
+            ec_probe_error: None,
+        }
     }
 
     pub fn open_with_paths(paths: SysfsPaths) -> Result<Self, AsusError> {
@@ -247,12 +285,31 @@ impl AsusControl {
         Ok(Self {
             paths,
             asus_hwmon,
+            daemon_socket: None,
             use_system_helpers: false,
             has_ec_backend: false,
+            ec_probe_error: None,
         })
     }
 
+    pub fn daemon_socket(&self) -> Option<&Path> {
+        self.daemon_socket.as_deref()
+    }
+
+    fn daemon_status_request(&self, payload: &str) -> Result<SystemStatus, AsusError> {
+        let sock = self.daemon_socket.as_deref().ok_or_else(|| {
+            AsusError::DeviceNotFound("daemon socket is not configured".to_string())
+        })?;
+        let raw = api::send_request(sock, payload)?;
+        api::parse_status_response(&raw)
+    }
+
     pub fn has_direct_hwmon_pwm(&self) -> bool {
+        if self.daemon_socket.is_some() {
+            return self
+                .daemon_status_request(r#"{"cmd":"status"}"#)
+                .is_ok_and(|s| s.backend == FanBackend::HwmonPwm);
+        }
         self.discover_fan_indices().is_ok_and(|idxs| {
             idxs.iter()
                 .any(|i| self.asus_hwmon.join(format!("pwm{i}")).is_file())
@@ -260,10 +317,21 @@ impl AsusControl {
     }
 
     pub fn has_ec_backend(&self) -> bool {
+        if self.daemon_socket.is_some() {
+            return self
+                .daemon_status_request(r#"{"cmd":"status"}"#)
+                .is_ok_and(|s| s.backend == FanBackend::AsusEc);
+        }
         self.has_ec_backend
     }
 
     pub fn backend(&self) -> FanBackend {
+        if self.daemon_socket.is_some() {
+            return self
+                .daemon_status_request(r#"{"cmd":"status"}"#)
+                .map(|s| s.backend)
+                .unwrap_or(FanBackend::None);
+        }
         if self.has_direct_hwmon_pwm() {
             FanBackend::HwmonPwm
         } else if self.has_ec_backend {
@@ -279,14 +347,33 @@ impl AsusControl {
     }
 
     pub fn has_custom_fan_curve(&self) -> bool {
+        if self.daemon_socket.is_some() {
+            return self
+                .daemon_status_request(r#"{"cmd":"status"}"#)
+                .is_ok_and(|s| s.has_custom_fan_curve);
+        }
         find_hwmon_by_name(&self.paths.hwmon_dir, "asus_custom_fan_curve").is_some()
     }
 
     pub fn get_fan_count(&self) -> Result<usize, AsusError> {
+        if self.daemon_socket.is_some() {
+            return Ok(self
+                .daemon_status_request(r#"{"cmd":"status"}"#)?
+                .fans
+                .len());
+        }
         Ok(self.discover_fan_indices()?.len())
     }
 
     pub fn get_fan_info(&self, fan_id: usize) -> Result<FanInfo, AsusError> {
+        if self.daemon_socket.is_some() {
+            let fans = self.daemon_status_request(r#"{"cmd":"status"}"#)?.fans;
+            let count = fans.len();
+            return fans
+                .into_iter()
+                .find(|f| f.id == fan_id)
+                .ok_or(AsusError::FanNotFound { id: fan_id, count });
+        }
         let indices = self.discover_fan_indices()?;
         let Some(&sysfs_index) = indices.get(fan_id) else {
             return Err(AsusError::FanNotFound {
@@ -298,6 +385,9 @@ impl AsusControl {
     }
 
     pub fn get_fans(&self) -> Result<Vec<FanInfo>, AsusError> {
+        if self.daemon_socket.is_some() {
+            return Ok(self.daemon_status_request(r#"{"cmd":"status"}"#)?.fans);
+        }
         let indices = self.discover_fan_indices()?;
         indices
             .into_iter()
@@ -321,6 +411,19 @@ impl AsusControl {
             return Err(AsusError::InvalidInput(format!(
                 "fan speed percent must be in 0..=100, got {percent}"
             )));
+        }
+
+        if self.daemon_socket.is_some() {
+            let payload =
+                format!("{{\"cmd\":\"set_fan_speed\",\"fan_id\":{fan_id},\"percent\":{percent}}}");
+            let status = self.daemon_status_request(&payload)?;
+            let duty = status
+                .fans
+                .iter()
+                .find(|f| f.id == fan_id)
+                .and_then(|f| f.pwm_duty)
+                .unwrap_or_else(|| percent_to_pwm(percent));
+            return Ok(outcome_from_backend(status.backend, fan_id, percent, duty));
         }
 
         if self.has_ec_backend && !self.has_direct_hwmon_pwm() {
@@ -351,6 +454,19 @@ impl AsusControl {
             return Err(AsusError::InvalidInput(format!(
                 "fan speed percent must be in 0..=100, got {percent}"
             )));
+        }
+
+        if self.daemon_socket.is_some() {
+            let payload = format!("{{\"cmd\":\"set_fan_speeds\",\"percent\":{percent}}}");
+            let status = self.daemon_status_request(&payload)?;
+            return Ok(status
+                .fans
+                .iter()
+                .map(|fan| {
+                    let duty = fan.pwm_duty.unwrap_or_else(|| percent_to_pwm(percent));
+                    outcome_from_backend(status.backend, fan.id, percent, duty)
+                })
+                .collect());
         }
 
         if self.has_ec_backend && !self.has_direct_hwmon_pwm() {
@@ -479,6 +595,17 @@ impl AsusControl {
     }
 
     pub fn read_cpu_temp(&self) -> Result<TempReading, AsusError> {
+        if self.daemon_socket.is_some() {
+            return self
+                .daemon_status_request(r#"{"cmd":"status"}"#)?
+                .cpu_temp
+                .ok_or_else(|| {
+                    AsusError::DeviceNotFound(
+                        "could not find a CPU temperature sensor in hwmon or thermal_zone"
+                            .to_string(),
+                    )
+                });
+        }
         read_cpu_temp_from_paths(&self.paths).ok_or_else(|| {
             AsusError::DeviceNotFound(
                 "could not find a CPU temperature sensor in hwmon or thermal_zone".to_string(),
@@ -487,6 +614,12 @@ impl AsusControl {
     }
 
     pub fn read_gpu_temps(&self) -> Vec<TempReading> {
+        if self.daemon_socket.is_some() {
+            return self
+                .daemon_status_request(r#"{"cmd":"status"}"#)
+                .map(|s| s.gpu_temps)
+                .unwrap_or_default();
+        }
         let mut temps = Vec::new();
         for dir in list_hwmon_dirs(&self.paths.hwmon_dir) {
             let Some(name) = read_trimmed_opt(&dir.join("name")) else {
@@ -502,6 +635,17 @@ impl AsusControl {
     }
 
     pub fn get_profile(&self) -> Result<ThermalProfile, AsusError> {
+        if self.daemon_socket.is_some() {
+            return self
+                .daemon_status_request(r#"{"cmd":"status"}"#)?
+                .active_profile
+                .ok_or_else(|| {
+                    AsusError::UnsupportedControl(
+                        "no platform-profile or throttle_thermal_policy exposed by daemon"
+                            .to_string(),
+                    )
+                });
+        }
         if let Some(profile_path) = self.find_platform_profile_file("profile") {
             let raw = read_trimmed(&profile_path)?;
             return ThermalProfile::parse(&raw);
@@ -521,6 +665,12 @@ impl AsusControl {
     }
 
     pub fn get_profile_choices(&self) -> Vec<String> {
+        if self.daemon_socket.is_some() {
+            return self
+                .daemon_status_request(r#"{"cmd":"status"}"#)
+                .map(|s| s.profile_choices)
+                .unwrap_or_default();
+        }
         if let Some(choices_path) = self.find_platform_profile_file("choices")
             && let Ok(raw) = read_trimmed(&choices_path)
         {
@@ -542,6 +692,14 @@ impl AsusControl {
     }
 
     pub fn set_profile(&self, profile: &ThermalProfile) -> Result<(), AsusError> {
+        if self.daemon_socket.is_some() {
+            let payload = format!(
+                "{{\"cmd\":\"set_profile\",\"profile\":{}}}",
+                api::json_escape(profile.as_platform_profile())
+            );
+            let _ = self.daemon_status_request(&payload)?;
+            return Ok(());
+        }
         // Prefer asusd via `asusctl` when available: it works unprivileged over D-Bus
         // and keeps asusd's AC/battery profile tracking in sync.
         if self.use_system_helpers && set_profile_via_asusctl(profile) {
@@ -569,6 +727,9 @@ impl AsusControl {
     }
 
     pub fn status(&self) -> Result<SystemStatus, AsusError> {
+        if self.daemon_socket.is_some() {
+            return self.daemon_status_request(r#"{"cmd":"status"}"#);
+        }
         let mut fans = self.get_fans()?;
         let mut ec_version = None;
         let backend = self.backend();
@@ -597,6 +758,7 @@ impl AsusControl {
             asus_hwmon_path: self.asus_hwmon.clone(),
             backend,
             ec_version,
+            ec_error: self.ec_probe_error.clone(),
             has_custom_fan_curve: self.has_custom_fan_curve(),
             fans,
             cpu_temp: read_cpu_temp_from_paths(&self.paths),
@@ -700,6 +862,30 @@ pub enum SetSpeedOutcome {
 
 pub fn percent_to_pwm(percent: u8) -> u8 {
     ((f32::from(percent.min(100)) / 100.0) * 255.0).round() as u8
+}
+
+fn outcome_from_backend(
+    backend: FanBackend,
+    fan_id: usize,
+    percent: u8,
+    duty: u8,
+) -> SetSpeedOutcome {
+    if percent == 0 {
+        return SetSpeedOutcome::AutoMode { fan_id };
+    }
+    match backend {
+        FanBackend::AsusEc => SetSpeedOutcome::EcDuty {
+            fan_id,
+            percent,
+            duty,
+        },
+        FanBackend::HwmonPwm => SetSpeedOutcome::ManualDuty {
+            fan_id,
+            percent,
+            duty,
+        },
+        _ => SetSpeedOutcome::FullSpeedOverride { fan_id },
+    }
 }
 
 fn find_hwmon_by_name(hwmon_dir: &Path, target: &str) -> Option<PathBuf> {

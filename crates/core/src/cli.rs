@@ -239,6 +239,9 @@ fn print_status(status: &crate::sysfs::SystemStatus) {
         Some(ver) => println!("Backend: {} (table v{ver:#04x})", status.backend.as_str()),
         None => println!("Backend: {}", status.backend.as_str()),
     }
+    if let Some(ec_err) = &status.ec_error {
+        println!("EC probe: {ec_err}");
+    }
     println!(
         "Custom fan curves (asus_custom_fan_curve): {}",
         if status.has_custom_fan_curve {

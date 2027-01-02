@@ -46,6 +46,16 @@ in
       description = "Group allowed to write ASUS fan/profile sysfs nodes when allowGroupAccess is enabled.";
     };
 
+    daemon.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Run asus-fan-controld as root listening on /run/asus-fan-control/asus-fan-control.sock
+        (group-owned by `programs.asus-fan-control.group`) so unprivileged CLI/GUI clients can
+        use the direct ASUS EC (0x25C/0x25D) backend without passwordless sudo or kmem access.
+      '';
+    };
+
     bootProfile = lib.mkOption {
       type = lib.types.nullOr (
         lib.types.enum [
@@ -69,6 +79,27 @@ in
       SUBSYSTEM=="platform", KERNEL=="asus-nb-wmi", RUN+="${chmodSysfs} ${cfg.group} /sys%p/throttle_thermal_policy"
       SUBSYSTEM=="platform-profile", RUN+="${chmodSysfs} ${cfg.group} /sys%p/profile"
     '';
+
+    systemd.services.asus-fan-controld = lib.mkIf cfg.daemon.enable {
+      description = "ASUS Fan Control privileged EC/sysfs daemon";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "systemd-udev-settle.service" ];
+      path = lib.optional config.services.asusd.enable config.services.asusd.package;
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = "${lib.getExe cfg.package} --serve=/run/asus-fan-control/asus-fan-control.sock";
+        RuntimeDirectory = "asus-fan-control";
+        RuntimeDirectoryMode = "0750";
+        User = "root";
+        Group = cfg.group;
+        UMask = "0007";
+        Restart = "on-failure";
+        RestartSec = 2;
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectHome = true;
+      };
+    };
 
     systemd.services.asus-fan-control-profile = lib.mkIf (cfg.bootProfile != null) {
       description = "Apply ASUS thermal profile on boot";
